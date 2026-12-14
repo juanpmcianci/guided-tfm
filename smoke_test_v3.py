@@ -46,7 +46,14 @@ from tabpfn.constants import ModelVersion
 
 
 def get_device():
-    return "cuda" if torch.cuda.is_available() else "cpu"
+    env_dev = os.environ.get("GUIDED_TFM_DEVICE")
+    if env_dev:
+        return env_dev
+    if torch.cuda.is_available():
+        return "cuda"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
 
 
 def make_tabpfn_reg(device, n_estimators=2):
