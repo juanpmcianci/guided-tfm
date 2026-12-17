@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "func-refine"
+version = "0.1.0"
+description = "Adaptive Function-Space Bayesian Refinement of Tabular Foundation Models (FuncRefineTFM & FuncRefineSystem)"
+readme = "results/func_refine/ICML_RESEARCH_REPORT.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.12",
+    "pandas>=2.1",
+    "scikit-learn>=1.4",
+    "lightgbm>=4.0",
+    "torch>=2.2",
+    "tabicl>=2.0.0",
+    "threadpoolctl>=3.1",
+]
+
+[project.optional-dependencies]
+tabarena = [
+    "tabarena>=0.1.0",
+    "autogluon.tabular>=1.4.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["func_refine*"]
