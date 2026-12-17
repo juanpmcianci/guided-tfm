@@ -116,3 +116,7 @@ class ImpulseKumoTTFTExecModel(AbstractExecModel):
     def cleanup(self):
         self._model = None
         _cleanup(self.device)
+
+
+ImpulseT1ExecModel = ImpulseKumoTTFTExecModel
+
