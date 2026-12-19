@@ -53,36 +53,41 @@ def _caruana_ensemble_weights(
     n_classes: int,
     n_steps: int = 25,
 ) -> np.ndarray:
-    """Greedy ensemble selection with replacement (Caruana et al. 2004) over M models."""
+    """Proper Caruana greedy ensemble selection with replacement (no premature break on ties).
+
+    Runs all `n_steps` iterations (allowing repeated selection of the best model so fine weights
+    like 90/10, 85/15, 80/20 are explored) and returns the weights of the best-scoring prefix.
+    """
     m = len(oof_preds)
     if m == 1:
         return np.array([1.0], dtype=np.float64)
 
     counts = np.zeros(m, dtype=np.float64)
-    # Start from the single best model on OOF
     single_scores = [score_predictions(y_true, p, task, binary_metric, n_classes) for p in oof_preds]
     best_i = int(np.argmin(single_scores))
     counts[best_i] = 1.0
     ens_sum = oof_preds[best_i].copy()
+
     best_score = single_scores[best_i]
+    best_counts = counts.copy()
 
     for step in range(2, n_steps + 1):
-        cand_best_i = -1
-        cand_best_sc = best_score
+        step_best_i = 0
+        step_best_sc = float("inf")
         for i in range(m):
             cand = (ens_sum + oof_preds[i]) / float(step)
             sc = score_predictions(y_true, cand, task, binary_metric, n_classes)
-            if sc < cand_best_sc - 1e-9:
-                cand_best_sc = sc
-                cand_best_i = i
-        if cand_best_i < 0:
-            break
-        counts[cand_best_i] += 1.0
-        ens_sum = ens_sum + oof_preds[cand_best_i]
-        best_score = cand_best_sc
+            if sc < step_best_sc:
+                step_best_sc = sc
+                step_best_i = i
+        counts[step_best_i] += 1.0
+        ens_sum = ens_sum + oof_preds[step_best_i]
+        if step_best_sc < best_score - 1e-9:
+            best_score = step_best_sc
+            best_counts = counts.copy()
 
-    w = counts / max(counts.sum(), 1.0)
-    w[w < 0.04] = 0.0
+    w = best_counts / max(best_counts.sum(), 1.0)
+    w[w < 0.03] = 0.0
     if w.sum() <= 0:
         w[0] = 1.0
     else:

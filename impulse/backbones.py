@@ -52,11 +52,11 @@ class KumoTabularModel:
         self.device = torch.device(self.device_str)
         is_cuda = self.device.type == "cuda"
 
-        # Device-aware defaults: CUDA matches NVIDIA Kumo-Tabular (16 est, up to 200k rows w/ CPU offload)
+        # Device-aware defaults: CUDA matches NVIDIA Kumo-Tabular (16 est, up to 100k rows w/ CPU offload)
         self.num_estimators = int(num_estimators if num_estimators is not None else (16 if is_cuda else 8))
-        self.max_context_rows = int(max_context_rows if max_context_rows is not None else (200_000 if is_cuda else 16_000))
-        self.max_context_cells = int(max_context_cells if max_context_cells is not None else (40_000_000 if is_cuda else 1_000_000))
-        self.query_batch_size = int(query_batch_size if query_batch_size is not None else (32_000 if is_cuda else 16_000))
+        self.max_context_rows = int(max_context_rows if max_context_rows is not None else (100_000 if is_cuda else 16_000))
+        self.max_context_cells = int(max_context_cells if max_context_cells is not None else (15_000_000 if is_cuda else 1_000_000))
+        self.query_batch_size = int(query_batch_size if query_batch_size is not None else (4096 if is_cuda else 16_000))
         self.use_cuda_offload = bool(use_cuda_offload and is_cuda)
         self.seed = int(seed)
         self.classes_: np.ndarray = np.array([0, 1])
@@ -123,12 +123,17 @@ class KumoTabularModel:
             if offload_arg is not None:
                 try:
                     return model(**kwargs, offload=offload_arg)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"[Kumo offload='cpu' fallback] {type(e).__name__}: {str(e)[:120]}", flush=True)
+                    if is_cuda:
+                        torch.cuda.empty_cache()
             return model(**kwargs)
 
-        # Query rows only cross-attend to context (linear in n_query)
-        eff_q_batch = self.query_batch_size if is_cuda else min(max(self.query_batch_size, 16000), max(2000, int(1_500_000 // n_feat)))
+        # Query rows only cross-attend to context; keep query batches bounded on large context so SDPA never OOMs
+        if is_cuda:
+            eff_q_batch = min(self.query_batch_size, 2048 if n_tr > 20_000 else 4096)
+        else:
+            eff_q_batch = min(max(self.query_batch_size, 16000), max(2000, int(1_500_000 // n_feat)))
 
         if len(X_te) <= eff_q_batch:
             X_all = pd.concat([X_tr, X_te], ignore_index=True)
@@ -136,7 +141,11 @@ class KumoTabularModel:
             table = sdm.TableTensor.from_pandas(df=X_all, stypes=stypes, device=self.device)
             with torch.no_grad():
                 out = _call_model(table, n_tr)
-            return out.to_pandas()
+            res_df = out.to_pandas()
+            del table, out
+            if is_cuda:
+                torch.cuda.empty_cache()
+            return res_df
 
         chunks = []
         for start in range(0, len(X_te), eff_q_batch):
@@ -147,6 +156,9 @@ class KumoTabularModel:
             with torch.no_grad():
                 out = _call_model(table, n_tr)
             chunks.append(out.to_pandas())
+            del table, out
+            if is_cuda:
+                torch.cuda.empty_cache()
         return pd.concat(chunks, ignore_index=True)
 
     def _run_forward(self, X_q: pd.DataFrame) -> pd.DataFrame:
@@ -163,12 +175,18 @@ class KumoTabularModel:
             eff_max_rows = min(eff_max_rows, 6000)
 
         if n_tr <= eff_max_rows:
-            out = self._forward_chunk(self._X_tr, self._y_tr, X_te, stypes, self.num_estimators, self.seed)
-            if self.device.type == "mps":
-                torch.mps.empty_cache()
-            elif self.device.type == "cuda":
-                torch.cuda.empty_cache()
-            return out
+            try:
+                out = self._forward_chunk(self._X_tr, self._y_tr, X_te, stypes, self.num_estimators, self.seed)
+                if self.device.type == "mps":
+                    torch.mps.empty_cache()
+                elif self.device.type == "cuda":
+                    torch.cuda.empty_cache()
+                return out
+            except torch.OutOfMemoryError:
+                print(f"[Kumo CUDA OOM backoff] n_tr={n_tr}, n_feat={n_feat} -> halving context to bagged {n_tr // 2}", flush=True)
+                if is_cuda:
+                    torch.cuda.empty_cache()
+                eff_max_rows = max(2000, n_tr // 2)
 
         # Large-N / wide-D bagging: sample eff_max_rows per estimator (stratified for classification)
         from sklearn.model_selection import train_test_split
