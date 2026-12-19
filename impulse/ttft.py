@@ -102,7 +102,7 @@ class KumoTTFTModel:
             n_classes = len(self.classes_)
 
         n = len(self._X_tr)
-        if n < 60 or (self.task == "classification" and n_classes > 10):
+        if self.n_steps <= 0 or n < 60 or (self.task == "classification" and n_classes > 10):
             self._best_delta = None
             self.best_step_ = 0
             self.blend_w_ = 0.0
@@ -269,22 +269,50 @@ class KumoTTFTModel:
             self.best_step_ = best_step
             self.val_loss_best_ = best_val
 
+            self.ttft_gate_ = {"accepted": False, "p_win": 0.0, "z_score": 0.0, "reason": "NO_IMPROVEMENT"}
             if best_step > 0:
+                from impulse.diagnostics import paired_bootstrap_gate
+
                 # Choose optimal inner-val blend w * pred_TTFT + (1 - w) * pred_frozen
                 best_w = 0.0
                 best_blend_v = val0
+                best_cand = pred0
                 for w in (0.25, 0.5, 0.75, 1.0):
                     cand = w * best_pred + (1.0 - w) * pred0
                     if self.task == "classification":
                         cand = np.clip(cand, 1e-7, 1.0)
                         cand /= cand.sum(axis=1, keepdims=True)
                     bv = score_val(cand)
-                    if bv < best_blend_v and bv < val0 * 0.998:
+                    if bv < best_blend_v:
                         best_blend_v = bv
                         best_w = w
-                self.blend_w_ = best_w
-                self.val_loss_best_ = best_blend_v
-                self._best_delta = {k: (best_state[k] - orig_state[k]).cpu() for k in tunable} if best_w > 0.0 else None
+                        best_cand = cand
+
+                if best_w > 0.0:
+                    gate = paired_bootstrap_gate(
+                        y_va_idx,
+                        pred0,
+                        best_cand,
+                        task=self.task,
+                        binary_metric=self.binary_metric,
+                        n_classes=n_classes,
+                        n_boot=200,
+                        min_p_win=0.85,
+                        min_se_z=1.0,
+                        min_rel_gain=0.002,
+                        seed=self.seed,
+                    )
+                    self.ttft_gate_ = gate
+                    if gate["accepted"]:
+                        self.blend_w_ = best_w
+                        self.val_loss_best_ = best_blend_v
+                        self._best_delta = {k: (best_state[k] - orig_state[k]).cpu() for k in tunable}
+                    else:
+                        self.blend_w_ = 0.0
+                        self._best_delta = None
+                else:
+                    self.blend_w_ = 0.0
+                    self._best_delta = None
             else:
                 self.blend_w_ = 0.0
                 self._best_delta = None
@@ -299,6 +327,10 @@ class KumoTTFTModel:
                     p.copy_(orig_state[k])
                     p.requires_grad_(False)
             inner.eval()
+            if self.device.type == "mps":
+                torch.mps.empty_cache()
+            elif self.device.type == "cuda":
+                torch.cuda.empty_cache()
         return self
 
     def _run_both(self, X_q: pd.DataFrame) -> np.ndarray:
