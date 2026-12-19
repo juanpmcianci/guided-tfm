@@ -14,11 +14,32 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.decomposition import TruncatedSVD
+from sklearn.decomposition import PCA, TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.feature_selection import f_classif, f_regression
 
 warnings.filterwarnings("ignore")
+
+_SHARED_ST_MODEL: dict[str, Any] = {}
+
+
+def _get_sentence_embedder(model_name: str = "sentence-transformers/all-MiniLM-L6-v2"):
+    """Lazy-load Apache-2.0 SentenceTransformer on CUDA when available (None if unavailable)."""
+    if model_name in _SHARED_ST_MODEL:
+        return _SHARED_ST_MODEL[model_name]
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            _SHARED_ST_MODEL[model_name] = None
+            return None
+        from sentence_transformers import SentenceTransformer
+
+        m = SentenceTransformer(model_name, device="cuda")
+        _SHARED_ST_MODEL[model_name] = m
+        return m
+    except Exception:
+        _SHARED_ST_MODEL[model_name] = None
+        return None
 
 
 def _is_text_series(s: pd.Series) -> bool:
@@ -93,6 +114,7 @@ class ImpulseFeaturizer:
         self._cat_cols: list[Any] = []
         self._num_cols: list[Any] = []
         self._text_pipes: dict[Any, tuple[TfidfVectorizer, TruncatedSVD]] = {}
+        self._dense_text_pca: dict[Any, PCA] = {}
         self._kumo_selected_cols: list[str] | None = None
         self.primary_time_col_: str | None = None
         self.cat_feature_names_: list[str] = []
@@ -124,12 +146,30 @@ class ImpulseFeaturizer:
             else:
                 self._num_cols.append(col)
 
-        # 2. Fit TF-IDF + TruncatedSVD per text column (strictly on X_train)
+        # 2. Fit TF-IDF + TruncatedSVD (and GPU dense MiniLM + PCA on CUDA) per text column strictly on X_train
+        self._dense_text_pca = {}
         if self._text_cols:
             n_comp = max(4, min(self.svd_components_per_col, self.max_total_text_svd // max(1, len(self._text_cols))))
             fit_n = min(len(df), 100_000)
+            st_model = _get_sentence_embedder()
             for col in self._text_cols:
-                txt = df[col].iloc[:fit_n].fillna("").astype(str)
+                txt = df[col].iloc[:fit_n].astype("object").fillna("").astype(str)
+                # 2a. Dense Apache-2.0 MiniLM embeddings on CUDA (deduplicated for speed) -> PCA fit on X_train
+                if st_model is not None:
+                    try:
+                        uniq_vals = txt.unique().tolist()
+                        if len(uniq_vals) >= 4:
+                            emb_u = st_model.encode(
+                                uniq_vals[:50_000], batch_size=256, show_progress_bar=False, normalize_embeddings=True
+                            )
+                            k_pca = min(n_comp, emb_u.shape[0] - 1, emb_u.shape[1])
+                            if k_pca >= 2:
+                                pca = PCA(n_components=k_pca, random_state=self.seed)
+                                pca.fit(emb_u)
+                                self._dense_text_pca[col] = pca
+                    except Exception:
+                        pass
+                # 2b. Always also fit TF-IDF + TruncatedSVD (captures exact n-gram / ID tokens)
                 try:
                     vec = TfidfVectorizer(
                         max_features=self.max_tfidf_features,
@@ -240,11 +280,25 @@ class ImpulseFeaturizer:
                     out_dict[f"dt_{idx}_hour"] = dt.dt.hour.astype(np.float32)
 
             elif col in self._text_cols:
-                txt = s.fillna("").astype(str)
+                txt = s.astype("object").fillna("").astype(str)
                 out_dict[f"txt_{idx}_len"] = txt.str.len().astype(np.float32)
                 out_dict[f"txt_{idx}_words"] = txt.str.split().str.len().astype(np.float32)
                 out_dict[f"txt_{idx}_digits"] = txt.str.count(r"\d").astype(np.float32)
                 out_dict[f"txt_{idx}_upper"] = txt.str.count(r"[A-Z]").astype(np.float32)
+                if col in self._dense_text_pca:
+                    st_model = _get_sentence_embedder()
+                    if st_model is not None:
+                        try:
+                            codes, uniques = pd.factorize(txt, sort=False)
+                            emb_u = st_model.encode(
+                                list(uniques), batch_size=256, show_progress_bar=False, normalize_embeddings=True
+                            )
+                            red_u = self._dense_text_pca[col].transform(emb_u).astype(np.float32)
+                            red = red_u[codes]
+                            for j in range(red.shape[1]):
+                                out_dict[f"txt_{idx}_emb{j}"] = red[:, j]
+                        except Exception:
+                            pass
                 if col in self._text_pipes:
                     vec, svd = self._text_pipes[col]
                     emb = svd.transform(vec.transform(txt)).astype(np.float32)

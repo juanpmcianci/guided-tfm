@@ -17,6 +17,7 @@ Key design guarantees:
 
 from __future__ import annotations
 
+import gc
 import warnings
 from typing import Any
 
@@ -353,6 +354,13 @@ class ImpulseT1TrackAModel:
                 except Exception:
                     oof_buckets["realmlp"].append(oof_buckets["kumo"][-1].copy())
                     self._fold_models["realmlp"].append(None)
+
+            del km, X_tr_fe, X_va_fe, X_tr_k, X_va_k
+            gc.collect()
+            if self.device == "mps" and hasattr(torch, "mps"):
+                torch.mps.empty_cache()
+            elif self.device == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         # Assemble full OOF arrays
         fam_names = list(oof_buckets.keys())

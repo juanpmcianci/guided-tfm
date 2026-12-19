@@ -22,12 +22,14 @@ from tabarena.benchmark.experiment import Experiment, ExperimentBatchRunner
 from tabarena.benchmark.task.metadata.collection import TaskMetadataCollection
 from tabarena.contexts import BeyondArenaContext
 
-from impulse.beyondarena_adapter import ImpulseT1ExecModel
+from impulse.beyondarena_adapter import ImpulseT1ExecModel, ImpulseT1TrackAExecModel
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Local MPS BeyondArena evaluation for Impulse-T1")
     ap.add_argument("--tag", default="Impulse-T1")
+    ap.add_argument("--engine", default="v1", choices=["v1", "tracka"])
+    ap.add_argument("--n-folds", type=int, default=3)
     ap.add_argument("--beyondarena-cache", default="results/beyondarena_lite")
     ap.add_argument("--out-dir", default="results/impulse/beyondarena_local")
     ap.add_argument("--max-datasets", type=int, default=45)
@@ -59,22 +61,35 @@ def main() -> None:
     tc = tc_all.subset([(ds, 0, 0) for ds in chosen_ds])
     tc.materialize()
 
-    exp = Experiment(
-        name=args.tag,
-        method_cls=ImpulseT1ExecModel,
-        method_kwargs=dict(
-            size="large",
-            num_estimators=args.num_estimators,
-            n_tune_layers=4,
-            n_steps=args.n_steps,
-            eval_every=5,
-            patience=3,
-            lr=3e-5,
-            fs_kl_weight=0.05,
-            max_ttft_rows=8000,
-            device=args.device,
-        ),
-    )
+    if args.engine == "tracka":
+        exp = Experiment(
+            name=args.tag,
+            method_cls=ImpulseT1TrackAExecModel,
+            method_kwargs=dict(
+                size="large",
+                num_estimators=args.num_estimators,
+                n_folds=args.n_folds,
+                use_realmlp=True,
+                device=args.device,
+            ),
+        )
+    else:
+        exp = Experiment(
+            name=args.tag,
+            method_cls=ImpulseT1ExecModel,
+            method_kwargs=dict(
+                size="large",
+                num_estimators=args.num_estimators,
+                n_tune_layers=4,
+                n_steps=args.n_steps,
+                eval_every=5,
+                patience=3,
+                lr=3e-5,
+                fs_kl_weight=0.05,
+                max_ttft_rows=8000,
+                device=args.device,
+            ),
+        )
 
     runner = ExperimentBatchRunner(
         expname=args.out_dir,
