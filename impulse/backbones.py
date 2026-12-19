@@ -55,7 +55,7 @@ class KumoTabularModel:
         # Device-aware defaults: CUDA matches NVIDIA Kumo-Tabular (16 est, up to 200k rows w/ CPU offload)
         self.num_estimators = int(num_estimators if num_estimators is not None else (16 if is_cuda else 8))
         self.max_context_rows = int(max_context_rows if max_context_rows is not None else (200_000 if is_cuda else 16_000))
-        self.max_context_cells = int(max_context_cells if max_context_cells is not None else (100_000_000 if is_cuda else 1_000_000))
+        self.max_context_cells = int(max_context_cells if max_context_cells is not None else (40_000_000 if is_cuda else 1_000_000))
         self.query_batch_size = int(query_batch_size if query_batch_size is not None else (32_000 if is_cuda else 16_000))
         self.use_cuda_offload = bool(use_cuda_offload and is_cuda)
         self.seed = int(seed)
