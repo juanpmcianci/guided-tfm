@@ -118,6 +118,26 @@ class ImpulseKumoTTFTExecModel(AbstractExecModel):
         self._model = None
         _cleanup(self.device)
 
+    def _predict(self, X: pd.DataFrame) -> pd.Series:
+        assert self._model is not None
+        out = self._model.predict(X.reset_index(drop=True))
+        return pd.Series(out, index=X.index)
+
+    def _predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
+        assert self._model is not None
+        probs = self._model.predict_proba(X.reset_index(drop=True))
+        full = np.full((len(probs), self._n_classes), 1e-7, dtype=np.float64)
+        for j, c in enumerate(self._model.classes_):
+            if 0 <= int(c) < self._n_classes:
+                full[:, int(c)] = probs[:, j]
+        full = np.clip(full, 1e-7, 1.0)
+        full /= full.sum(axis=1, keepdims=True)
+        return pd.DataFrame(full, index=X.index, columns=list(range(self._n_classes)))
+
+    def cleanup(self):
+        self._model = None
+        _cleanup(self.device)
+
 
 ImpulseT1ExecModel = ImpulseKumoTTFTExecModel
 
@@ -230,6 +250,26 @@ class ImpulseT1V2ExecModel(AbstractExecModel):
         self._model = None
         _cleanup(self.device)
 
+    def _predict(self, X: pd.DataFrame) -> pd.Series:
+        assert self._model is not None
+        out = self._model.predict(X.reset_index(drop=True))
+        return pd.Series(out, index=X.index)
+
+    def _predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
+        assert self._model is not None
+        probs = self._model.predict_proba(X.reset_index(drop=True))
+        full = np.full((len(probs), self._n_classes), 1e-7, dtype=np.float64)
+        for j, c in enumerate(self._model.classes_):
+            if 0 <= int(c) < self._n_classes:
+                full[:, int(c)] = probs[:, j]
+        full = np.clip(full, 1e-7, 1.0)
+        full /= full.sum(axis=1, keepdims=True)
+        return pd.DataFrame(full, index=X.index, columns=list(range(self._n_classes)))
+
+    def cleanup(self):
+        self._model = None
+        _cleanup(self.device)
+
 
 class ImpulseT1TrackAExecModel(AbstractExecModel):
     """Impulse-T1 (Track A): Leakage-free K-fold OOF Kumo-Tabular + LightGBM + CatBoost + RealMLP."""
@@ -290,6 +330,91 @@ class ImpulseT1TrackAExecModel(AbstractExecModel):
             seed=self.seed,
         ).fit(X_df, y_arr, time_on=time_on, group_on=group_on)
         print(f"[Impulse-T1 TrackA] {self._model.summary_}", flush=True)
+        _cleanup(self.device)
+
+    def _predict(self, X: pd.DataFrame) -> pd.Series:
+        assert self._model is not None
+        out = self._model.predict(X.reset_index(drop=True))
+        return pd.Series(out, index=X.index)
+
+    def _predict_proba(self, X: pd.DataFrame) -> pd.DataFrame:
+        assert self._model is not None
+        probs = self._model.predict_proba(X.reset_index(drop=True))
+        full = np.full((len(probs), self._n_classes), 1e-7, dtype=np.float64)
+        for j, c in enumerate(self._model.classes_):
+            if 0 <= int(c) < self._n_classes:
+                full[:, int(c)] = probs[:, j]
+        full = np.clip(full, 1e-7, 1.0)
+        full /= full.sum(axis=1, keepdims=True)
+        return pd.DataFrame(full, index=X.index, columns=list(range(self._n_classes)))
+
+    def cleanup(self):
+        self._model = None
+        _cleanup(self.device)
+
+
+class ImpulseT1V3ExecModel(AbstractExecModel):
+    """Impulse-T1 v3: Overfitting-guarded multi-TFM (Kumo + LightPFN-2 + TabICLv2) + multi-config portfolio."""
+
+    preprocess_data = False
+    preprocess_label = True
+
+    def __init__(
+        self,
+        problem_type: str,
+        eval_metric,
+        *,
+        size: str = "large",
+        num_estimators: int | None = None,
+        n_folds: int = 3,
+        use_multi_tfm: bool = True,
+        use_realmlp: bool = True,
+        device: str = "auto",
+        seed: int = 42,
+        **kwargs,
+    ):
+        super().__init__(problem_type=problem_type, eval_metric=eval_metric, **kwargs)
+        self.size = size
+        self.num_estimators = num_estimators
+        self.n_folds = int(n_folds)
+        self.use_multi_tfm = bool(use_multi_tfm)
+        self.use_realmlp = bool(use_realmlp)
+        if device == "auto":
+            self.device = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
+        else:
+            self.device = device
+        self.seed = int(seed)
+        self._model = None
+        self._task = "regression"
+        self._n_classes = 1
+
+    def _fit(self, X: pd.DataFrame, y: pd.Series, X_val=None, y_val=None):
+        from impulse.engine_v3 import ImpulseT1V3Model
+
+        self._task = "regression" if self.problem_type == "regression" else "classification"
+        X_df = X.reset_index(drop=True)
+        y_arr = y.to_numpy(dtype=np.float32) if self._task == "regression" else y.to_numpy(dtype=int)
+        self._n_classes = 1 if self._task == "regression" else int(np.max(y_arr) + 1)
+
+        metric_name = getattr(self.eval_metric, "name", str(self.eval_metric)).lower()
+        bin_metric = "roc_auc" if ("roc_auc" in metric_name and self._n_classes == 2) else "log_loss"
+
+        vmeta = getattr(self, "validation_metadata", None)
+        time_on = getattr(vmeta, "time_on", None) if vmeta is not None else None
+        group_on = getattr(vmeta, "group_on", None) if vmeta is not None else None
+
+        self._model = ImpulseT1V3Model(
+            task=self._task,
+            size=self.size,
+            num_estimators=self.num_estimators,
+            n_folds=self.n_folds,
+            use_multi_tfm=self.use_multi_tfm,
+            use_realmlp=self.use_realmlp,
+            binary_metric=bin_metric,
+            device=self.device,
+            seed=self.seed,
+        ).fit(X_df, y_arr, time_on=time_on, group_on=group_on)
+        print(f"[Impulse-T1 v3] {self._model.summary_}", flush=True)
         _cleanup(self.device)
 
     def _predict(self, X: pd.DataFrame) -> pd.Series:
