@@ -101,12 +101,12 @@ class KumoTabularModel:
 
         n_feat = max(1, min(500, X_tr.shape[1]))
         is_cuda = self.device.type == "cuda"
-        # Use NVIDIA sdm native CPU activation offloading on CUDA for large context/wide tables
+        # Use NVIDIA sdm native CPU activation offloading on CUDA whenever context is large (rows OR cells)
         n_cls = len(self.classes_) if self.task == "classification" else 1
         want_offload = (
             self.use_cuda_offload
             and is_cuda
-            and (n_tr * n_feat > 2_000_000)
+            and (n_tr > 15_000 or n_tr * n_feat > 2_000_000)
             and (self.task == "regression" or n_cls <= 10)
         )
         offload_arg = "cpu" if want_offload else None
@@ -129,37 +129,52 @@ class KumoTabularModel:
                         torch.cuda.empty_cache()
             return model(**kwargs)
 
-        # Query rows only cross-attend to context; keep query batches bounded on large context so SDPA never OOMs
+        # With CUDA bf16 autocast, FlashAttention runs in O(n_query + n_tr) VRAM;
+        # keep a generous cell-based query batch (with automatic OOM halving safety net).
         if is_cuda:
-            eff_q_batch = min(self.query_batch_size, 2048 if n_tr > 20_000 else 4096)
+            eff_q_batch = min(65_536, max(4096, int(10_000_000 // n_feat)))
         else:
             eff_q_batch = min(max(self.query_batch_size, 16000), max(2000, int(1_500_000 // n_feat)))
 
-        if len(X_te) <= eff_q_batch:
-            X_all = pd.concat([X_tr, X_te], ignore_index=True)
-            X_all[target_col] = np.concatenate([y_tr, np.zeros(len(X_te), dtype=y_tr.dtype)])
-            table = sdm.TableTensor.from_pandas(df=X_all, stypes=stypes, device=self.device)
-            with torch.no_grad():
-                out = _call_model(table, n_tr)
-            res_df = out.to_pandas()
-            del table, out
-            if is_cuda:
-                torch.cuda.empty_cache()
-            return res_df
+        def _run_chunks(q_bs: int) -> pd.DataFrame:
+            if len(X_te) <= q_bs:
+                X_all = pd.concat([X_tr, X_te], ignore_index=True)
+                X_all[target_col] = np.concatenate([y_tr, np.zeros(len(X_te), dtype=y_tr.dtype)])
+                table = sdm.TableTensor.from_pandas(df=X_all, stypes=stypes, device=self.device)
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=is_cuda):
+                    out = _call_model(table, n_tr)
+                res_df = out.to_pandas()
+                del table, out
+                if is_cuda:
+                    torch.cuda.empty_cache()
+                return res_df
 
-        chunks = []
-        for start in range(0, len(X_te), eff_q_batch):
-            X_q_b = X_te.iloc[start : start + eff_q_batch]
-            X_all = pd.concat([X_tr, X_q_b], ignore_index=True)
-            X_all[target_col] = np.concatenate([y_tr, np.zeros(len(X_q_b), dtype=y_tr.dtype)])
-            table = sdm.TableTensor.from_pandas(df=X_all, stypes=stypes, device=self.device)
-            with torch.no_grad():
-                out = _call_model(table, n_tr)
-            chunks.append(out.to_pandas())
-            del table, out
-            if is_cuda:
-                torch.cuda.empty_cache()
-        return pd.concat(chunks, ignore_index=True)
+            chunks = []
+            for start in range(0, len(X_te), q_bs):
+                X_q_b = X_te.iloc[start : start + q_bs]
+                X_all = pd.concat([X_tr, X_q_b], ignore_index=True)
+                X_all[target_col] = np.concatenate([y_tr, np.zeros(len(X_q_b), dtype=y_tr.dtype)])
+                table = sdm.TableTensor.from_pandas(df=X_all, stypes=stypes, device=self.device)
+                with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=is_cuda):
+                    out = _call_model(table, n_tr)
+                chunks.append(out.to_pandas())
+                del table, out
+                if is_cuda:
+                    torch.cuda.empty_cache()
+            return pd.concat(chunks, ignore_index=True)
+
+        # Retry with smaller query batch on transient CUDA SDPA OOM before ever shrinking context
+        cur_q_bs = eff_q_batch
+        while True:
+            try:
+                return _run_chunks(cur_q_bs)
+            except torch.OutOfMemoryError:
+                if is_cuda:
+                    torch.cuda.empty_cache()
+                if (not is_cuda) or cur_q_bs <= 1024:
+                    raise
+                cur_q_bs = max(1024, cur_q_bs // 2)
+                print(f"[Kumo SDPA OOM] retrying with query_batch={cur_q_bs} (n_tr={n_tr}, n_feat={n_feat})", flush=True)
 
     def _run_forward(self, X_q: pd.DataFrame) -> pd.DataFrame:
         assert self._X_tr is not None and self._y_tr is not None
